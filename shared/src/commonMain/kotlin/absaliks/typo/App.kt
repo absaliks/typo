@@ -1,5 +1,12 @@
 package absaliks.typo
 
+import absaliks.typo.stats.InMemoryStatsRepository
+import absaliks.typo.stats.StatsRange
+import absaliks.typo.stats.StatsRepository
+import absaliks.typo.stats.StatsScreen
+import absaliks.typo.stats.StatsSnapshot
+import absaliks.typo.stats.WordRankingFilter
+import absaliks.typo.stats.currentEpochMillis
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,8 +28,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -33,9 +42,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -49,20 +60,40 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlin.random.Random
 import kotlin.time.TimeSource
 
+private enum class AppView {
+    TEST,
+    STATS,
+}
+
 private val ErrorRed = Color(0xFFD32F2F)
+private val BestGreen = Color(0xFF2E7D32)
 
 private val TypingTestColorScheme = lightColorScheme(
     error = ErrorRed,
 )
 
+private inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Throwable) {
+    Result.failure(e)
+}
+
 @Composable
 fun App(
     loadLines: suspend () -> List<String> = ::loadTextLines,
     random: Random = Random.Default,
+    statsRepository: StatsRepository? = null,
 ) {
+    val repository = statsRepository ?: remember { InMemoryStatsRepository() }
+    val coroutineScope = rememberCoroutineScope()
+
     MaterialTheme(colorScheme = TypingTestColorScheme) {
         val timeOrigin = remember { TimeSource.Monotonic.markNow() }
         fun nowMillis(): Long = timeOrigin.elapsedNow().inWholeMilliseconds
@@ -71,8 +102,34 @@ fun App(
         var loadError by remember { mutableStateOf<String?>(null) }
         var sessionState by remember { mutableStateOf<TypingTestState?>(null) }
 
+        var activeView by remember { mutableStateOf(AppView.TEST) }
+        var statsRange by remember { mutableStateOf(StatsRange.ALL_TIME) }
+        var wordFilter by remember { mutableStateOf(WordRankingFilter()) }
+        var statsSnapshot by remember { mutableStateOf<StatsSnapshot?>(null) }
+        var statsLoading by remember { mutableStateOf(false) }
+        var statsError by remember { mutableStateOf<String?>(null) }
+        var statsRevision by remember { mutableStateOf(0) }
+        var allTimeSessionCount by remember { mutableStateOf(0) }
+        var allTimeBestCpm by remember { mutableStateOf<Int?>(null) }
+        var lastSessionPersonalBest by remember { mutableStateOf(false) }
+        var lastSavedSessionId by remember { mutableStateOf<Int?>(null) }
+
+        fun switchView(target: AppView) {
+            if (target == AppView.STATS && activeView == AppView.TEST) {
+                val current = sessionState
+                if (current != null && current.status == TypingTestStatus.RUNNING) {
+                    sessionState = TypingTestEngine.createSession(
+                        line = current.sourceLine,
+                        sessionId = current.sessionId + 1,
+                    )
+                    lastSessionPersonalBest = false
+                }
+            }
+            activeView = target
+        }
+
         LaunchedEffect(loadLines) {
-            runCatching { loadLines() }
+            runSuspendCatching { loadLines() }
                 .onSuccess { loaded ->
                     if (loaded.isEmpty()) {
                         loadError = "texts.txt is empty."
@@ -88,63 +145,176 @@ fun App(
                 }
         }
 
-        Box(
+        LaunchedEffect(repository) {
+            runSuspendCatching {
+                repository.getAllTimeSessionCount() to repository.getAllTimeBestCpm()
+            }.onSuccess { [count, best] ->
+                allTimeSessionCount = count
+                allTimeBestCpm = best
+            }.onFailure { error ->
+                statsError = error.message ?: "Failed to load statistics metadata."
+            }
+        }
+
+        LaunchedEffect(activeView, statsRange, wordFilter, statsRevision, repository) {
+            if (activeView != AppView.STATS) return@LaunchedEffect
+            statsLoading = true
+            runSuspendCatching {
+                repository.loadStats(range = statsRange, wordFilter = wordFilter)
+            }.onSuccess { loaded ->
+                statsSnapshot = loaded
+                allTimeSessionCount = loaded.allTimeSessionCount
+                allTimeBestCpm = if (loaded.allTimeSessionCount == 0) null else loaded.allTimeBestCpm
+                statsError = null
+            }.onFailure { error ->
+                statsError = error.message ?: "Failed to load statistics."
+            }
+            statsLoading = false
+        }
+
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
                 .safeContentPadding()
-                .padding(24.dp),
-            contentAlignment = Alignment.Center,
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val currentState = sessionState
-            val currentLines = lines
-            val currentError = loadError
+            AppHeaderBar(
+                activeView = activeView,
+                sessionCount = allTimeSessionCount,
+                onSelectView = ::switchView,
+            )
 
-            when {
-                currentError != null -> {
-                    Text(
-                        text = currentError,
-                        color = ErrorRed,
-                        style = MaterialTheme.typography.bodyLarge,
+            Spacer(modifier = Modifier.height(16.dp))
+
+            when (activeView) {
+                AppView.STATS -> {
+                    StatsScreen(
+                        snapshot = statsSnapshot,
+                        isLoading = statsLoading,
+                        errorMessage = statsError,
+                        selectedRange = statsRange,
+                        wordFilter = wordFilter,
+                        onSelectRange = { statsRange = it },
+                        onUpdateWordFilter = { wordFilter = it },
+                        onClearStats = {
+                            coroutineScope.launch {
+                                runSuspendCatching { repository.clearAll() }
+                                    .onSuccess {
+                                        allTimeSessionCount = 0
+                                        allTimeBestCpm = null
+                                        lastSessionPersonalBest = false
+                                        statsSnapshot = null
+                                        statsError = null
+                                        statsRevision++
+                                    }
+                                    .onFailure { error ->
+                                        statsError = error.message ?: "Failed to clear statistics."
+                                    }
+                            }
+                        },
+                        onStartTyping = { switchView(AppView.TEST) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
                     )
                 }
 
-                currentState == null || currentLines == null -> {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                AppView.TEST -> {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        CircularProgressIndicator()
-                        Text(
-                            text = "Loading texts...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                        val currentState = sessionState
+                        val currentLines = lines
+                        val currentError = loadError
 
-                else -> {
-                    TypingTestContent(
-                        state = currentState,
-                        onInputChange = { newInput ->
-                            sessionState = TypingTestEngine.onInputChanged(
-                                state = currentState,
-                                rawNewInput = newInput,
-                                nowMillis = nowMillis(),
-                            )
-                        },
-                        onRestart = {
-                            val nextLine = TypingTestEngine.pickRandomLine(
-                                lines = currentLines,
-                                excludeLine = currentState.sourceLine,
-                                random = random,
-                            )
-                            sessionState = TypingTestEngine.createSession(
-                                line = nextLine,
-                                sessionId = currentState.sessionId + 1,
-                            )
-                        },
-                    )
+                        when {
+                            currentError != null -> {
+                                Text(
+                                    text = currentError,
+                                    color = ErrorRed,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                            }
+
+                            currentState == null || currentLines == null -> {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    CircularProgressIndicator()
+                                    Text(
+                                        text = "Loading texts...",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+
+                            else -> {
+                                TypingTestContent(
+                                    state = currentState,
+                                    isNewPersonalBest = lastSessionPersonalBest,
+                                    onInputChange = { newInput ->
+                                        val updated = TypingTestEngine.onInputChanged(
+                                            state = currentState,
+                                            rawNewInput = newInput,
+                                            nowMillis = nowMillis(),
+                                        )
+                                        sessionState = updated
+                                        if (
+                                            currentState.status != TypingTestStatus.FINISHED &&
+                                            updated.status == TypingTestStatus.FINISHED &&
+                                            updated.sessionId != lastSavedSessionId
+                                        ) {
+                                            lastSavedSessionId = updated.sessionId
+                                            val finishedStats = updated.stats
+                                            if (finishedStats != null) {
+                                                val previousBest = allTimeBestCpm
+                                                lastSessionPersonalBest =
+                                                    previousBest != null && finishedStats.charsPerMinute > previousBest
+                                                val completedAt = currentEpochMillis()
+                                                coroutineScope.launch {
+                                                    runSuspendCatching {
+                                                        repository.recordSession(
+                                                            completedAtEpochMs = completedAt,
+                                                            sourceLine = updated.sourceLine,
+                                                            stats = finishedStats,
+                                                        )
+                                                        repository.getAllTimeSessionCount() to repository.getAllTimeBestCpm()
+                                                    }.onSuccess { [count, best] ->
+                                                        allTimeSessionCount = count
+                                                        allTimeBestCpm = best
+                                                        statsError = null
+                                                        statsRevision++
+                                                    }.onFailure { error ->
+                                                        statsError = error.message ?: "Failed to save session stats."
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onRestart = {
+                                        lastSessionPersonalBest = false
+                                        val nextLine = TypingTestEngine.pickRandomLine(
+                                            lines = currentLines,
+                                            excludeLine = currentState.sourceLine,
+                                            random = random,
+                                        )
+                                        sessionState = TypingTestEngine.createSession(
+                                            line = nextLine,
+                                            sessionId = currentState.sessionId + 1,
+                                        )
+                                    },
+                                    onViewStats = { switchView(AppView.STATS) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -152,10 +322,91 @@ fun App(
 }
 
 @Composable
+private fun AppHeaderBar(
+    activeView: AppView,
+    sessionCount: Int,
+    onSelectView: (AppView) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 940.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            Text(
+                text = "Typo",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Text(
+                text = if (activeView == AppView.TEST) "Typing Test" else "Statistics",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        ) {
+            Row(
+                modifier = Modifier.padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ViewTogglePill(
+                    label = "Test",
+                    selected = activeView == AppView.TEST,
+                    onClick = { onSelectView(AppView.TEST) },
+                )
+                ViewTogglePill(
+                    label = if (sessionCount > 0) "Stats ($sessionCount)" else "Stats",
+                    selected = activeView == AppView.STATS,
+                    onClick = { onSelectView(AppView.STATS) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewTogglePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val bgColor = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent
+    val textColor = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = textColor,
+        )
+    }
+}
+
+@Composable
 private fun TypingTestContent(
     state: TypingTestState,
+    isNewPersonalBest: Boolean,
     onInputChange: (String) -> Unit,
     onRestart: () -> Unit,
+    onViewStats: () -> Unit,
 ) {
     val focusRequester = remember { FocusRequester() }
     val targetCardInteractionSource = remember { MutableInteractionSource() }
@@ -322,46 +573,151 @@ private fun TypingTestContent(
         val stats = state.stats
         if (stats != null) {
             Spacer(modifier = Modifier.height(24.dp))
-            ResultsCard(stats = stats)
+            ResultsCard(
+                stats = stats,
+                isNewPersonalBest = isNewPersonalBest,
+            )
         }
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        Button(
-            onClick = {
-                onRestart()
-                focusRequester.requestFocus()
-            },
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(text = "Restart")
+            Button(
+                onClick = {
+                    onRestart()
+                    focusRequester.requestFocus()
+                },
+            ) {
+                Text(text = "Restart")
+            }
+
+            if (stats != null) {
+                OutlinedButton(onClick = onViewStats) {
+                    Text(text = "View Stats")
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ResultsCard(stats: TypingTestStats) {
+private fun ResultsCard(
+    stats: TypingTestStats,
+    isNewPersonalBest: Boolean,
+) {
+    val timedWords = remember(stats.wordResults) {
+        stats.wordResults.filter { it.durationMillis > 0L && it.effectiveChars > 0 }
+    }
+    val fastestWord = remember(timedWords) { timedWords.maxByOrNull { it.charsPerMinute } }
+    val slowestWord = remember(timedWords) { timedWords.minByOrNull { it.charsPerMinute } }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
         ),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 20.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            MetricTile(value = "${stats.charsPerMinute} CPM", label = "Chars / min")
-            MetricTile(
-                value = TypingTestEngine.formatAccuracy(stats.accuracyPercent),
-                label = "Accuracy",
-            )
-            MetricTile(value = "${stats.typoCount}", label = "Typos")
-            MetricTile(
-                value = TypingTestEngine.formatDurationSeconds(stats.elapsedMillis),
-                label = "Time",
-            )
+            if (isNewPersonalBest) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = BestGreen.copy(alpha = 0.14f),
+                    ) {
+                        Text(
+                            text = "New Personal Best!",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BestGreen,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                MetricTile(value = "${stats.charsPerMinute} CPM", label = "Chars / min")
+                MetricTile(
+                    value = TypingTestEngine.formatOneDecimal(stats.wordsPerMinute),
+                    label = "WPM",
+                )
+                MetricTile(
+                    value = TypingTestEngine.formatAccuracy(stats.accuracyPercent),
+                    label = "Accuracy",
+                )
+                MetricTile(
+                    value = TypingTestEngine.formatAccuracy(stats.consistencyPercent),
+                    label = "Consistency",
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                CompactMetricTile(value = "${stats.rawCharsPerMinute} CPM", label = "Raw CPM")
+                CompactMetricTile(value = "${stats.burstCharsPerMinute} CPM", label = "Burst CPM")
+                CompactMetricTile(
+                    value = "${stats.completedChars} chars / ${stats.wordCount} words",
+                    label = "Length",
+                )
+                CompactMetricTile(
+                    value = "${stats.typoCount} / ${stats.backspaceCount}",
+                    label = "Typos / BS",
+                )
+                CompactMetricTile(
+                    value = TypingTestEngine.formatDurationSeconds(stats.elapsedMillis),
+                    label = "Time",
+                )
+            }
+
+            if (fastestWord != null && slowestWord != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                                append("Fastest: ")
+                            }
+                            withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)) {
+                                append(fastestWord.normalizedWord)
+                            }
+                            withStyle(SpanStyle(color = BestGreen)) {
+                                append(" (${fastestWord.charsPerMinute} CPM)")
+                            }
+                            withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                                append("   \u2022   Slowest: ")
+                            }
+                            withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)) {
+                                append(slowestWord.normalizedWord)
+                            }
+                            withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                                append(" (${slowestWord.charsPerMinute} CPM)")
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }
@@ -384,6 +740,29 @@ private fun MetricTile(
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun CompactMetricTile(
+    value: String,
+    label: String,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }

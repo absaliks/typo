@@ -21,6 +21,7 @@ compose.desktop {
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
+            modules("java.sql")
             packageName = "absaliks.typo"
             packageVersion = "1.0.0"
         }
@@ -29,4 +30,5 @@ compose.desktop {
 
 tasks.withType<JavaExec>().configureEach {
     providers.systemProperty("texts").orNull?.let { systemProperty("texts", it) }
+    providers.systemProperty("statsDb").orNull?.let { systemProperty("statsDb", it) }
 }

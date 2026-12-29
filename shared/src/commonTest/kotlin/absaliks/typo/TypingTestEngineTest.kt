@@ -1,5 +1,12 @@
 package absaliks.typo
 
+import absaliks.typo.stats.InMemoryStatsRepository
+import absaliks.typo.stats.SessionRecord
+import absaliks.typo.stats.StatsRange
+import absaliks.typo.stats.WordRankingFilter
+import absaliks.typo.stats.computePracticeStreaks
+import absaliks.typo.stats.computeProgressionDeltas
+import kotlinx.coroutines.runBlocking
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -61,7 +68,7 @@ class TypingTestEngineTest {
     @Test
     fun typingCorrectWordAndSpaceRemovesWordAndClearsInput() {
         var state = TypingTestEngine.createSession("cat dog")
-        for ((index, ch) in "cat".withIndex()) {
+        for (index in "cat".indices) {
             state = TypingTestEngine.onInputChanged(state, "cat".substring(0, index + 1), nowMillis = 100L + index)
         }
         assertEquals("cat", state.input)
@@ -191,5 +198,254 @@ class TypingTestEngineTest {
         assertEquals("95.7%", TypingTestEngine.formatAccuracy(95.66))
         assertEquals("0.0s", TypingTestEngine.formatDurationSeconds(-200L))
         assertEquals("12.4s", TypingTestEngine.formatDurationSeconds(12_360L))
+        assertEquals("0.0", TypingTestEngine.formatOneDecimal(0.0))
+        assertEquals("-2.5", TypingTestEngine.formatOneDecimal(-2.5))
+        assertEquals("12.4", TypingTestEngine.formatOneDecimal(12.36))
+        assertEquals("0", TypingTestEngine.formatCount(0L))
+        assertEquals("999", TypingTestEngine.formatCount(999L))
+        assertEquals("1,234,567", TypingTestEngine.formatCount(1_234_567L))
+        assertEquals("42s", TypingTestEngine.formatTotalPracticeTime(42_000L))
+        assertEquals("13m 24s", TypingTestEngine.formatTotalPracticeTime(804_000L))
+        assertEquals("1h 12m", TypingTestEngine.formatTotalPracticeTime(4_320_000L))
+        assertEquals("420 ms", TypingTestEngine.formatWordDuration(420L))
+        assertEquals("1.4s", TypingTestEngine.formatWordDuration(1_400L))
+    }
+
+    @Test
+    fun constantCadenceTypingHasZeroPositionBiasAndPerfectConsistency() {
+        var state = TypingTestEngine.createSession("ab cd ef")
+        var time = 1_000L
+        val step = 200L
+        val sequence = listOf(
+            "a", "ab", "ab ",
+            "c", "cd", "cd ",
+            "e", "ef",
+        )
+        for (input in sequence) {
+            state = TypingTestEngine.onInputChanged(state, input, nowMillis = time)
+            time += step
+        }
+
+        val stats = assertNotNull(state.stats)
+        assertEquals(3, stats.wordCount)
+        assertEquals(3, stats.wordResults.size)
+        stats.wordResults.forEach { word ->
+            assertEquals(300, word.charsPerMinute)
+            assertEquals(0, word.typoCount)
+            assertEquals(0, word.backspaceCount)
+        }
+        assertEquals(100.0, stats.consistencyPercent, absoluteTolerance = 0.01)
+        assertEquals(343, stats.charsPerMinute) // 8 * 60_000 / 1_400 = 342.86 -> 343
+        assertEquals(343, stats.burstCharsPerMinute)
+        assertEquals(200.0, stats.avgInterKeyMillis, absoluteTolerance = 0.01)
+        assertEquals(200L, stats.maxPauseMillis)
+    }
+
+    @Test
+    fun unevenCadenceTracksRawBurstConsistencyBackspacesAndErrorWords() {
+        var state = TypingTestEngine.createSession("cat dog bird")
+        // Word 1: "cat" fast
+        state = TypingTestEngine.onInputChanged(state, "c", nowMillis = 0L)
+        state = TypingTestEngine.onInputChanged(state, "ca", nowMillis = 100L)
+        state = TypingTestEngine.onInputChanged(state, "cat", nowMillis = 200L)
+        state = TypingTestEngine.onInputChanged(state, "cat ", nowMillis = 300L)
+        // Word 2: "dog" with pause, typo, and backspace
+        state = TypingTestEngine.onInputChanged(state, "d", nowMillis = 1_300L) // 1000ms pause
+        state = TypingTestEngine.onInputChanged(state, "dx", nowMillis = 1_500L) // typo
+        state = TypingTestEngine.onInputChanged(state, "d", nowMillis = 1_650L) // backspace
+        state = TypingTestEngine.onInputChanged(state, "do", nowMillis = 1_800L)
+        state = TypingTestEngine.onInputChanged(state, "dog", nowMillis = 1_950L)
+        state = TypingTestEngine.onInputChanged(state, "dog ", nowMillis = 2_100L)
+        // Word 3: "bird"
+        state = TypingTestEngine.onInputChanged(state, "b", nowMillis = 2_200L)
+        state = TypingTestEngine.onInputChanged(state, "bi", nowMillis = 2_300L)
+        state = TypingTestEngine.onInputChanged(state, "bir", nowMillis = 2_400L)
+        state = TypingTestEngine.onInputChanged(state, "bird", nowMillis = 2_500L)
+
+        val stats = assertNotNull(state.stats)
+        assertEquals(12, stats.completedChars)
+        assertEquals(3, stats.wordCount)
+        assertEquals(1, stats.backspaceCount)
+        assertEquals(1, stats.deletedChars)
+        assertEquals(1, stats.errorWordCount)
+        assertEquals(1_000L, stats.maxPauseMillis)
+        assertEquals(stats.charsPerMinute / 5.0, stats.wordsPerMinute, absoluteTolerance = 0.001)
+        assertTrue(stats.rawCharsPerMinute > stats.charsPerMinute)
+        assertTrue(stats.consistencyPercent < 100.0)
+        assertEquals(1, stats.wordResults[1].typoCount)
+        assertEquals(1, stats.wordResults[1].backspaceCount)
+        assertEquals(0, stats.wordResults[0].typoCount)
+        assertEquals(0, stats.wordResults[2].typoCount)
+    }
+
+    @Test
+    fun normalizeWordStripsOuterPunctuationAndLowercases() {
+        assertEquals("valley", TypingTestEngine.normalizeWord("valley,"))
+        assertEquals("the", TypingTestEngine.normalizeWord("The"))
+        assertEquals("light-years", TypingTestEngine.normalizeWord("\"light-years!\""))
+        assertEquals("don't", TypingTestEngine.normalizeWord("don't."))
+        assertEquals("---", TypingTestEngine.normalizeWord("---"))
+    }
+
+    @Test
+    fun charResultsCaptureAttemptsTyposLatencyAndFinalCharacter() {
+        var state = TypingTestEngine.createSession("hi me")
+        state = TypingTestEngine.onInputChanged(state, "h", nowMillis = 1_000L)
+        state = TypingTestEngine.onInputChanged(state, "hi", nowMillis = 1_200L) // 'i' timed 200ms
+        state = TypingTestEngine.onInputChanged(state, "hi ", nowMillis = 1_400L)
+        state = TypingTestEngine.onInputChanged(state, "m", nowMillis = 1_650L) // 'm' timed 250ms
+        state = TypingTestEngine.onInputChanged(state, "mx", nowMillis = 1_800L) // 'e' typo
+        state = TypingTestEngine.onInputChanged(state, "m", nowMillis = 1_900L)
+        state = TypingTestEngine.onInputChanged(state, "me", nowMillis = 2_200L) // 'e' correct timed 300ms
+
+        val stats = assertNotNull(state.stats)
+        val byChar = stats.charResults.associateBy { it.expectedChar }
+
+        val h = assertNotNull(byChar['h'])
+        assertEquals(1, h.attempts)
+        assertEquals(0, h.typos)
+        assertEquals(0, h.timedHits)
+
+        val i = assertNotNull(byChar['i'])
+        assertEquals(1, i.attempts)
+        assertEquals(0, i.typos)
+        assertEquals(1, i.timedHits)
+        assertEquals(200L, i.totalLatencyMillis)
+
+        val e = assertNotNull(byChar['e'])
+        assertEquals(2, e.attempts)
+        assertEquals(1, e.typos)
+        assertEquals(1, e.timedHits)
+        assertEquals(300L, e.totalLatencyMillis)
+    }
+
+    @Test
+    fun singleWordSessionHandlesShortAndNormalWords() {
+        var oneChar = TypingTestEngine.createSession("a")
+        oneChar = TypingTestEngine.onInputChanged(oneChar, "a", nowMillis = 500L)
+        val oneCharStats = assertNotNull(oneChar.stats)
+        assertEquals(1, oneCharStats.wordCount)
+        assertEquals(0, oneCharStats.wordResults.single().effectiveChars)
+        assertEquals(0, oneCharStats.wordResults.single().charsPerMinute)
+        assertEquals(100.0, oneCharStats.consistencyPercent, absoluteTolerance = 0.01)
+
+        var normalWord = TypingTestEngine.createSession("go")
+        normalWord = TypingTestEngine.onInputChanged(normalWord, "g", nowMillis = 1_000L)
+        normalWord = TypingTestEngine.onInputChanged(normalWord, "go", nowMillis = 1_200L)
+        val normalStats = assertNotNull(normalWord.stats)
+        assertEquals(1, normalStats.wordResults.single().effectiveChars)
+        assertEquals(300, normalStats.wordResults.single().charsPerMinute)
+    }
+
+    @Test
+    fun practiceStreaksHandleEmptyAliveBrokenAndLongestRuns() {
+        val dayMs = 86_400_000L
+        val toDay: (Long) -> Long = { it / dayMs }
+
+        assertEquals(0 to 0, computePracticeStreaks(emptyList(), nowEpochMs = 10 * dayMs, toEpochDay = toDay))
+        assertEquals(1 to 1, computePracticeStreaks(listOf(10 * dayMs), nowEpochMs = 10 * dayMs, toEpochDay = toDay))
+
+        // Consecutive days ending today (with multiple sessions on same day)
+        assertEquals(
+            3 to 3,
+            computePracticeStreaks(
+                listOf(8 * dayMs, 9 * dayMs, 9 * dayMs + 500L, 10 * dayMs),
+                nowEpochMs = 10 * dayMs,
+                toEpochDay = toDay,
+            ),
+        )
+
+        // Alive streak ending yesterday
+        assertEquals(
+            2 to 2,
+            computePracticeStreaks(
+                listOf(8 * dayMs, 9 * dayMs),
+                nowEpochMs = 10 * dayMs,
+                toEpochDay = toDay,
+            ),
+        )
+
+        // Broken streak (2+ days ago), longer historical run
+        assertEquals(
+            0 to 3,
+            computePracticeStreaks(
+                listOf(1 * dayMs, 2 * dayMs, 3 * dayMs, 7 * dayMs, 8 * dayMs),
+                nowEpochMs = 10 * dayMs,
+                toEpochDay = toDay,
+            ),
+        )
+    }
+
+    @Test
+    fun progressionDeltasRequireFourSessionsAndTrackDirection() {
+        fun rec(id: Long, cpm: Int, acc: Double) = SessionRecord(
+            id = id,
+            completedAtEpochMs = id * 1_000L,
+            sourceLine = "test",
+            completedChars = 10,
+            wordCount = 2,
+            elapsedMillis = 2_000L,
+            charsPerMinute = cpm,
+            rawCharsPerMinute = cpm,
+            burstCharsPerMinute = cpm,
+            wordsPerMinute = cpm / 5.0,
+            accuracyPercent = acc,
+            consistencyPercent = 95.0,
+            typoCount = 0,
+            totalKeystrokes = 10,
+            backspaceCount = 0,
+            deletedChars = 0,
+            errorWordCount = 0,
+            avgInterKeyMillis = 200.0,
+            maxPauseMillis = 250L,
+        )
+
+        assertEquals(null to null, computeProgressionDeltas(listOf(rec(1, 200, 90.0), rec(2, 220, 92.0), rec(3, 240, 94.0))))
+
+        val [upCpm, upAcc] = computeProgressionDeltas(
+            listOf(rec(1, 200, 90.0), rec(2, 210, 91.0), rec(3, 260, 96.0), rec(4, 270, 97.0)),
+        )
+        assertEquals(60.0, assertNotNull(upCpm), absoluteTolerance = 0.01)
+        assertEquals(6.0, assertNotNull(upAcc), absoluteTolerance = 0.01)
+
+        val [downCpm, downAcc] = computeProgressionDeltas(
+            listOf(rec(1, 300, 98.0), rec(2, 290, 97.0), rec(3, 240, 92.0), rec(4, 230, 91.0)),
+        )
+        assertEquals(-60.0, assertNotNull(downCpm), absoluteTolerance = 0.01)
+        assertEquals(-6.0, assertNotNull(downAcc), absoluteTolerance = 0.01)
+    }
+
+    @Test
+    fun inMemoryStatsRepositoryRoundTripsAndFilters() = runBlocking {
+        val repo = InMemoryStatsRepository()
+        val now = 100L * 86_400_000L
+
+        var s1 = TypingTestEngine.createSession("Valley, hi")
+        s1 = TypingTestEngine.onInputChanged(s1, "V", 0L)
+        s1 = TypingTestEngine.onInputChanged(s1, "Va", 100L)
+        s1 = TypingTestEngine.onInputChanged(s1, "Val", 200L)
+        s1 = TypingTestEngine.onInputChanged(s1, "Vall", 300L)
+        s1 = TypingTestEngine.onInputChanged(s1, "Valle", 400L)
+        s1 = TypingTestEngine.onInputChanged(s1, "Valley", 500L)
+        s1 = TypingTestEngine.onInputChanged(s1, "Valley,", 600L)
+        s1 = TypingTestEngine.onInputChanged(s1, "Valley, ", 700L)
+        s1 = TypingTestEngine.onInputChanged(s1, "h", 800L)
+        s1 = TypingTestEngine.onInputChanged(s1, "hi", 1_000L)
+
+        repo.recordSession(now, s1.sourceLine, assertNotNull(s1.stats))
+        assertEquals(1, repo.getAllTimeSessionCount())
+        assertNotNull(repo.getAllTimeBestCpm())
+
+        val snapshot = repo.loadStats(
+            range = StatsRange.ALL_TIME,
+            wordFilter = WordRankingFilter(minWordLength = 3, minOccurrences = 1),
+            nowEpochMs = now,
+        )
+        assertEquals(1, snapshot.summary.sessionCount)
+        assertEquals(listOf("valley"), snapshot.fastestWords.map { it.word })
+
+        repo.clearAll()
+        assertEquals(0, repo.getAllTimeSessionCount())
+        assertNull(repo.getAllTimeBestCpm())
     }
 }
