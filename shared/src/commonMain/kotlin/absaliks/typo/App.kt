@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.safeContentPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -36,6 +37,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,6 +63,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 import kotlin.time.TimeSource
@@ -113,6 +117,9 @@ fun App(
         var allTimeBestCpm by remember { mutableStateOf<Int?>(null) }
         var lastSessionPersonalBest by remember { mutableStateOf(false) }
         var lastSavedSessionId by remember { mutableStateOf<Int?>(null) }
+        var lastSaveDeferred by remember { mutableStateOf<Deferred<Long?>?>(null) }
+        var lastSessionDiscarded by remember { mutableStateOf(false) }
+        var isDiscardingResult by remember { mutableStateOf(false) }
 
         fun switchView(target: AppView) {
             if (target == AppView.STATS && activeView == AppView.TEST) {
@@ -123,6 +130,9 @@ fun App(
                         sessionId = current.sessionId + 1,
                     )
                     lastSessionPersonalBest = false
+                    lastSaveDeferred = null
+                    lastSessionDiscarded = false
+                    isDiscardingResult = false
                 }
             }
             activeView = target
@@ -205,6 +215,9 @@ fun App(
                                         allTimeSessionCount = 0
                                         allTimeBestCpm = null
                                         lastSessionPersonalBest = false
+                                        lastSaveDeferred = null
+                                        lastSessionDiscarded = sessionState?.status == TypingTestStatus.FINISHED
+                                        isDiscardingResult = false
                                         statsSnapshot = null
                                         statsError = null
                                         statsRevision++
@@ -259,6 +272,8 @@ fun App(
                                 TypingTestContent(
                                     state = currentState,
                                     isNewPersonalBest = lastSessionPersonalBest,
+                                    isResultDiscarded = lastSessionDiscarded,
+                                    isDiscardingResult = isDiscardingResult,
                                     onInputChange = { newInput ->
                                         val updated = TypingTestEngine.onInputChanged(
                                             state = currentState,
@@ -272,15 +287,18 @@ fun App(
                                             updated.sessionId != lastSavedSessionId
                                         ) {
                                             lastSavedSessionId = updated.sessionId
+                                            lastSessionDiscarded = false
+                                            isDiscardingResult = false
                                             val finishedStats = updated.stats
                                             if (finishedStats != null) {
                                                 val previousBest = allTimeBestCpm
                                                 lastSessionPersonalBest =
                                                     previousBest != null && finishedStats.charsPerMinute > previousBest
                                                 val completedAt = currentEpochMillis()
-                                                coroutineScope.launch {
+                                                lastSaveDeferred = coroutineScope.async {
+                                                    var savedRecordId: Long? = null
                                                     runSuspendCatching {
-                                                        repository.recordSession(
+                                                        savedRecordId = repository.recordSession(
                                                             completedAtEpochMs = completedAt,
                                                             sourceLine = updated.sourceLine,
                                                             stats = finishedStats,
@@ -294,12 +312,18 @@ fun App(
                                                     }.onFailure { error ->
                                                         statsError = error.message ?: "Failed to save session stats."
                                                     }
+                                                    savedRecordId
                                                 }
+                                            } else {
+                                                lastSaveDeferred = null
                                             }
                                         }
                                     },
                                     onRestart = {
                                         lastSessionPersonalBest = false
+                                        lastSaveDeferred = null
+                                        lastSessionDiscarded = false
+                                        isDiscardingResult = false
                                         val nextLine = TypingTestEngine.pickRandomLine(
                                             lines = currentLines,
                                             excludeLine = currentState.sourceLine,
@@ -309,6 +333,41 @@ fun App(
                                             line = nextLine,
                                             sessionId = currentState.sessionId + 1,
                                         )
+                                    },
+                                    onDiscardResult = {
+                                        if (!lastSessionDiscarded && !isDiscardingResult) {
+                                            val targetSessionId = currentState.sessionId
+                                            val saveDeferred = lastSaveDeferred
+                                            isDiscardingResult = true
+                                            coroutineScope.launch {
+                                                val recordId = saveDeferred?.await()
+                                                if (recordId != null) {
+                                                    runSuspendCatching {
+                                                        repository.deleteSession(recordId)
+                                                        repository.getAllTimeSessionCount() to repository.getAllTimeBestCpm()
+                                                    }.onSuccess { [count, best] ->
+                                                        allTimeSessionCount = count
+                                                        allTimeBestCpm = best
+                                                        statsError = null
+                                                        statsRevision++
+                                                        if (sessionState?.sessionId == targetSessionId) {
+                                                            lastSaveDeferred = null
+                                                            lastSessionPersonalBest = false
+                                                            lastSessionDiscarded = true
+                                                        }
+                                                    }.onFailure { error ->
+                                                        statsError = error.message ?: "Failed to discard session stats."
+                                                    }
+                                                } else if (sessionState?.sessionId == targetSessionId) {
+                                                    lastSaveDeferred = null
+                                                    lastSessionPersonalBest = false
+                                                    lastSessionDiscarded = true
+                                                }
+                                                if (sessionState?.sessionId == targetSessionId) {
+                                                    isDiscardingResult = false
+                                                }
+                                            }
+                                        }
                                     },
                                     onViewStats = { switchView(AppView.STATS) },
                                 )
@@ -404,8 +463,11 @@ private fun ViewTogglePill(
 private fun TypingTestContent(
     state: TypingTestState,
     isNewPersonalBest: Boolean,
+    isResultDiscarded: Boolean,
+    isDiscardingResult: Boolean,
     onInputChange: (String) -> Unit,
     onRestart: () -> Unit,
+    onDiscardResult: () -> Unit,
     onViewStats: () -> Unit,
 ) {
     val focusRequester = remember { FocusRequester() }
@@ -418,7 +480,7 @@ private fun TypingTestContent(
     val statusText = when (state.status) {
         TypingTestStatus.IDLE -> "Press any key to start"
         TypingTestStatus.RUNNING -> "Words: ${state.currentWordIndex}/${state.words.size}  \u2022  Typos: ${state.typoCount}"
-        TypingTestStatus.FINISHED -> "Exercise complete"
+        TypingTestStatus.FINISHED -> if (isResultDiscarded) "Result discarded" else "Exercise complete"
     }
 
     val currentWord = state.currentWord
@@ -576,6 +638,7 @@ private fun TypingTestContent(
             ResultsCard(
                 stats = stats,
                 isNewPersonalBest = isNewPersonalBest,
+                isDiscarded = isResultDiscarded,
             )
         }
 
@@ -598,6 +661,13 @@ private fun TypingTestContent(
                 OutlinedButton(onClick = onViewStats) {
                     Text(text = "View Stats")
                 }
+                TextButton(
+                    onClick = onDiscardResult,
+                    enabled = !isResultDiscarded && !isDiscardingResult,
+                    colors = ButtonDefaults.textButtonColors(contentColor = ErrorRed),
+                ) {
+                    Text(text = if (isResultDiscarded) "Discarded" else "Discard Result")
+                }
             }
         }
     }
@@ -607,6 +677,7 @@ private fun TypingTestContent(
 private fun ResultsCard(
     stats: TypingTestStats,
     isNewPersonalBest: Boolean,
+    isDiscarded: Boolean,
 ) {
     val timedWords = remember(stats.wordResults) {
         stats.wordResults.filter { it.durationMillis > 0L && it.effectiveChars > 0 }
@@ -626,7 +697,22 @@ private fun ResultsCard(
                 .padding(horizontal = 24.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (isNewPersonalBest) {
+            if (isDiscarded) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = ErrorRed.copy(alpha = 0.12f),
+                    ) {
+                        Text(
+                            text = "Result discarded",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ErrorRed,
+                        )
+                    }
+                }
+            } else if (isNewPersonalBest) {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),

@@ -326,6 +326,15 @@ class SqliteStatsRepository(
         }
     }
 
+    override suspend fun deleteSession(sessionId: Long): Boolean = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            connection.prepareStatement("DELETE FROM sessions WHERE id = ?").use { ps ->
+                ps.setLong(1, sessionId)
+                ps.executeUpdate() > 0
+            }
+        }
+    }
+
     @Suppress("SqlWithoutWhere")
     override suspend fun clearAll() = withContext(Dispatchers.IO) {
         synchronized(lock) {

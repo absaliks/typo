@@ -23,6 +23,8 @@ interface StatsRepository {
 
     suspend fun getAllTimeSessionCount(): Int
 
+    suspend fun deleteSession(sessionId: Long): Boolean
+
     suspend fun clearAll()
 }
 
@@ -242,6 +244,9 @@ class InMemoryStatsRepository : StatsRepository {
 
     override suspend fun getAllTimeSessionCount(): Int =
         storedSessions.size
+
+    override suspend fun deleteSession(sessionId: Long): Boolean =
+        storedSessions.removeAll { it.record.id == sessionId }
 
     override suspend fun clearAll() {
         storedSessions.clear()

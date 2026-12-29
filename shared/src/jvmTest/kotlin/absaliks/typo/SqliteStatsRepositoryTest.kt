@@ -10,6 +10,7 @@ import kotlin.io.path.createTempDirectory
 import kotlin.io.path.deleteRecursively
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -292,6 +293,75 @@ class SqliteStatsRepositoryTest {
                         stmt.executeQuery("SELECT COUNT(*) FROM $table").use { rs ->
                             assertTrue(rs.next())
                             assertEquals(0, rs.getInt(1), "Expected $table to be empty after clearAll()")
+                        }
+                    }
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalPathApi::class)
+    @Test
+    fun deleteSessionCascadesAndLeavesOtherSessionsIntact() = runBlocking {
+        val tempDir = createTempDirectory("typo-sqlite-delete-")
+        val dbFile = tempDir.resolve("stats.db").toFile()
+        val now = 1_760_000_000_000L
+        try {
+            val firstStats = buildStats("alpha beta", charDurationMs = 200L)
+            val secondStats = buildStats("quartz zebra", charDurationMs = 100L, typoOnWordIndex = 0)
+            val firstId: Long
+            val secondId: Long
+
+            SqliteStatsRepository(dbFile.absolutePath).use { repo ->
+                firstId = repo.recordSession(now, "alpha beta", firstStats)
+                secondId = repo.recordSession(now + 1_000L, "quartz zebra", secondStats)
+                assertEquals(2, repo.getAllTimeSessionCount())
+                assertEquals(secondStats.charsPerMinute, repo.getAllTimeBestCpm())
+
+                assertTrue(repo.deleteSession(secondId))
+                assertFalse(repo.deleteSession(secondId))
+                assertFalse(repo.deleteSession(999_999L))
+
+                assertEquals(1, repo.getAllTimeSessionCount())
+                assertEquals(firstStats.charsPerMinute, repo.getAllTimeBestCpm())
+
+                val snapshot = repo.loadStats(
+                    range = StatsRange.ALL_TIME,
+                    wordFilter = WordRankingFilter(minWordLength = 1, minOccurrences = 1),
+                    nowEpochMs = now + 2_000L,
+                )
+                assertEquals(1, snapshot.summary.sessionCount)
+                assertEquals(listOf(firstId), snapshot.sessionsChronological.map { it.id })
+                assertEquals(setOf("alpha", "beta"), snapshot.fastestWords.map { it.word }.toSet())
+                assertTrue(snapshot.mostMistypedChars.isEmpty())
+            }
+
+            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { conn ->
+                conn.prepareStatement("SELECT COUNT(*) FROM sessions WHERE id = ?").use { ps ->
+                    ps.setLong(1, secondId)
+                    ps.executeQuery().use { rs ->
+                        assertTrue(rs.next())
+                        assertEquals(0, rs.getInt(1), "Expected deleted session row to be gone")
+                    }
+                    ps.setLong(1, firstId)
+                    ps.executeQuery().use { rs ->
+                        assertTrue(rs.next())
+                        assertEquals(1, rs.getInt(1), "Expected kept session row to remain")
+                    }
+                }
+                for (table in listOf("word_stats", "char_stats")) {
+                    conn.prepareStatement("SELECT COUNT(*) FROM $table WHERE session_id = ?").use { ps ->
+                        ps.setLong(1, secondId)
+                        ps.executeQuery().use { rs ->
+                            assertTrue(rs.next())
+                            assertEquals(0, rs.getInt(1), "Expected $table rows for deleted session to cascade")
+                        }
+                        ps.setLong(1, firstId)
+                        ps.executeQuery().use { rs ->
+                            assertTrue(rs.next())
+                            assertTrue(rs.getInt(1) > 0, "Expected $table rows for kept session to remain")
                         }
                     }
                 }

@@ -448,4 +448,48 @@ class TypingTestEngineTest {
         assertEquals(0, repo.getAllTimeSessionCount())
         assertNull(repo.getAllTimeBestCpm())
     }
+
+    @Test
+    fun inMemoryStatsRepositoryDeleteSessionRemovesOnlyTargetSession() = runBlocking {
+        val repo = InMemoryStatsRepository()
+        val now = 100L * 86_400_000L
+
+        var first = TypingTestEngine.createSession("alpha")
+        first = TypingTestEngine.onInputChanged(first, "a", 0L)
+        first = TypingTestEngine.onInputChanged(first, "al", 200L)
+        first = TypingTestEngine.onInputChanged(first, "alp", 400L)
+        first = TypingTestEngine.onInputChanged(first, "alph", 600L)
+        first = TypingTestEngine.onInputChanged(first, "alpha", 800L)
+        val firstStats = assertNotNull(first.stats)
+
+        var second = TypingTestEngine.createSession("quartz")
+        second = TypingTestEngine.onInputChanged(second, "q", 0L)
+        second = TypingTestEngine.onInputChanged(second, "qx", 50L)
+        second = TypingTestEngine.onInputChanged(second, "q", 100L)
+        second = TypingTestEngine.onInputChanged(second, "qu", 150L)
+        second = TypingTestEngine.onInputChanged(second, "qua", 200L)
+        second = TypingTestEngine.onInputChanged(second, "quar", 250L)
+        second = TypingTestEngine.onInputChanged(second, "quart", 300L)
+        second = TypingTestEngine.onInputChanged(second, "quartz", 350L)
+        val secondStats = assertNotNull(second.stats)
+
+        val firstId = repo.recordSession(now, first.sourceLine, firstStats)
+        val secondId = repo.recordSession(now + 1_000L, second.sourceLine, secondStats)
+        assertEquals(2, repo.getAllTimeSessionCount())
+        assertEquals(secondStats.charsPerMinute, repo.getAllTimeBestCpm())
+
+        assertTrue(repo.deleteSession(secondId))
+        assertFalse(repo.deleteSession(secondId))
+        assertEquals(1, repo.getAllTimeSessionCount())
+        assertEquals(firstStats.charsPerMinute, repo.getAllTimeBestCpm())
+
+        val snapshot = repo.loadStats(
+            range = StatsRange.ALL_TIME,
+            wordFilter = WordRankingFilter(minWordLength = 1, minOccurrences = 1),
+            nowEpochMs = now + 2_000L,
+        )
+        assertEquals(listOf(firstId), snapshot.sessionsChronological.map { it.id })
+        assertEquals(listOf("alpha"), snapshot.fastestWords.map { it.word })
+        assertTrue(snapshot.mostMistypedChars.isEmpty())
+    }
 }
