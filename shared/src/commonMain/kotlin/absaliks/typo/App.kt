@@ -319,7 +319,7 @@ fun App(
                                             }
                                         }
                                     },
-                                    onRestart = {
+                                    onNewTest = {
                                         lastSessionPersonalBest = false
                                         lastSaveDeferred = null
                                         lastSessionDiscarded = false
@@ -466,7 +466,7 @@ private fun TypingTestContent(
     isResultDiscarded: Boolean,
     isDiscardingResult: Boolean,
     onInputChange: (String) -> Unit,
-    onRestart: () -> Unit,
+    onNewTest: () -> Unit,
     onDiscardResult: () -> Unit,
     onViewStats: () -> Unit,
 ) {
@@ -650,11 +650,11 @@ private fun TypingTestContent(
         ) {
             Button(
                 onClick = {
-                    onRestart()
+                    onNewTest()
                     focusRequester.requestFocus()
                 },
             ) {
-                Text(text = "Restart")
+                Text(text = "New Test")
             }
 
             if (stats != null) {
