@@ -3,7 +3,12 @@ package absaliks.typo
 import absaliks.typo.stats.SqliteStatsRepository
 import absaliks.typo.stats.StatsRange
 import absaliks.typo.stats.WordRankingFilter
+import absaliks.typo.stats.plainTextClipEntry
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.platform.asAwtTransferable
 import kotlinx.coroutines.runBlocking
+import java.awt.datatransfer.DataFlavor
+import java.io.File
 import java.sql.DriverManager
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.createTempDirectory
@@ -369,5 +374,85 @@ class SqliteStatsRepositoryTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    private fun sqliteDiskSize(dbFile: File): Long {
+        var total = dbFile.length()
+        for (suffix in listOf("-wal", "-shm")) {
+            val sidecar = File("${dbFile.path}$suffix")
+            if (sidecar.isFile) {
+                total += sidecar.length()
+            }
+        }
+        return total
+    }
+
+    @OptIn(ExperimentalPathApi::class)
+    @Test
+    fun databaseInfoReportsNormalizedPathAndSizeAcrossWritesAndClear() = runBlocking {
+        val tempDir = createTempDirectory("typo-sqlite-info-")
+        val rawPath = tempDir.resolve("nested/../stats.db").toString()
+        val expectedFile = tempDir.resolve("stats.db").toFile().absoluteFile.normalize()
+        val now = 1_760_000_000_000L
+        try {
+            SqliteStatsRepository(rawPath).use { repo ->
+                assertEquals(expectedFile.path, repo.databasePath)
+
+                val initialSnapshot = repo.loadStats(nowEpochMs = now)
+                val initialInfo = assertNotNull(initialSnapshot.databaseInfo)
+                assertEquals(expectedFile.path, initialInfo.path)
+                val initialSize = assertNotNull(initialInfo.sizeBytes)
+                assertTrue(initialSize > 0L)
+                assertEquals(sqliteDiskSize(expectedFile), initialSize)
+
+                val stats = buildStats(
+                    line = "alpha beta gamma delta epsilon zeta eta theta iota kappa",
+                    charDurationMs = 120L,
+                    typoOnWordIndex = 2,
+                )
+                repeat(20) { index ->
+                    repo.recordSession(now + index * 1_000L, stats.wordResults.joinToString(" ") { it.rawWord }, stats)
+                }
+
+                val populatedSnapshot = repo.loadStats(nowEpochMs = now + 25_000L)
+                val populatedInfo = assertNotNull(populatedSnapshot.databaseInfo)
+                val populatedSize = assertNotNull(populatedInfo.sizeBytes)
+                assertEquals(sqliteDiskSize(expectedFile), populatedSize)
+                assertTrue(
+                    populatedSize > initialSize,
+                    "Expected database size to grow after inserts ($populatedSize <= $initialSize)",
+                )
+
+                repo.clearAll()
+                val clearedSnapshot = repo.loadStats(nowEpochMs = now + 30_000L)
+                val clearedInfo = assertNotNull(clearedSnapshot.databaseInfo)
+                val clearedSize = assertNotNull(clearedInfo.sizeBytes)
+                assertTrue(clearedSize > 0L)
+                assertEquals(sqliteDiskSize(expectedFile), clearedSize)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun inMemorySqliteReportsMemoryPathAndLogicalSize() = runBlocking {
+        SqliteStatsRepository(":memory:").use { repo ->
+            assertEquals(":memory:", repo.databasePath)
+            val snapshot = repo.loadStats()
+            val info = assertNotNull(snapshot.databaseInfo)
+            assertEquals(":memory:", info.path)
+            val size = assertNotNull(info.sizeBytes)
+            assertTrue(size > 0L)
+        }
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun plainTextClipEntryExposesStringFlavor() {
+        val samplePath = "/tmp/typo/stats.db"
+        val clipEntry = plainTextClipEntry(samplePath)
+        val transferable = assertNotNull(clipEntry.asAwtTransferable)
+        assertEquals(samplePath, transferable.getTransferData(DataFlavor.stringFlavor))
     }
 }

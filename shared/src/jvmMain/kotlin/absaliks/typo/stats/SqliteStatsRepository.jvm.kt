@@ -7,22 +7,27 @@ import java.io.File
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.PreparedStatement
+import java.sql.SQLException
 
 class SqliteStatsRepository(
     private val dbPath: String = defaultStatsDbPath(),
 ) : StatsRepository, AutoCloseable {
 
     private val lock = Any()
+    private val resolvedDbFile: File? = if (dbPath == ":memory:") {
+        null
+    } else {
+        File(dbPath).absoluteFile.normalize()
+    }
+    override val databasePath: String = resolvedDbFile?.path ?: dbPath
     private val connection: Connection
 
     init {
-        if (dbPath != ":memory:") {
-            File(dbPath).absoluteFile.parentFile?.mkdirs()
-        }
-        val jdbcUrl = if (dbPath == ":memory:") {
+        resolvedDbFile?.parentFile?.mkdirs()
+        val jdbcUrl = if (resolvedDbFile == null) {
             "jdbc:sqlite::memory:"
         } else {
-            "jdbc:sqlite:${File(dbPath).absolutePath}"
+            "jdbc:sqlite:${resolvedDbFile.path}"
         }
         connection = DriverManager.getConnection(jdbcUrl)
         initializeSchema()
@@ -32,7 +37,7 @@ class SqliteStatsRepository(
         connection.createStatement().use { stmt ->
             stmt.execute("PRAGMA foreign_keys = ON;")
             stmt.execute("PRAGMA busy_timeout = 5000;")
-            if (dbPath != ":memory:") {
+            if (resolvedDbFile != null) {
                 stmt.execute("PRAGMA journal_mode = WAL;")
             }
 
@@ -309,6 +314,10 @@ class SqliteStatsRepository(
                 slowestChars = slowestChars,
                 allTimeSessionCount = allTimeCount,
                 allTimeBestCpm = allTimeBestCpm,
+                databaseInfo = StatsDatabaseInfo(
+                    path = databasePath,
+                    sizeBytes = queryDatabaseSizeBytes(),
+                ),
             )
         }
     }
@@ -339,6 +348,7 @@ class SqliteStatsRepository(
     override suspend fun clearAll() = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val previousAutoCommit = connection.autoCommit
+            var committed = false
             connection.autoCommit = false
             try {
                 connection.createStatement().use { stmt ->
@@ -347,6 +357,7 @@ class SqliteStatsRepository(
                     stmt.executeUpdate("DELETE FROM sessions")
                 }
                 connection.commit()
+                committed = true
             } catch (error: Throwable) {
                 try {
                     connection.rollback()
@@ -356,6 +367,17 @@ class SqliteStatsRepository(
             } finally {
                 connection.autoCommit = previousAutoCommit
             }
+            if (committed && connection.autoCommit) {
+                try {
+                    connection.createStatement().use { stmt ->
+                        stmt.execute("VACUUM;")
+                        if (resolvedDbFile != null) {
+                            stmt.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                        }
+                    }
+                } catch (_: SQLException) {
+                }
+            }
         }
     }
 
@@ -364,6 +386,35 @@ class SqliteStatsRepository(
             if (!connection.isClosed) {
                 connection.close()
             }
+        }
+    }
+
+    private fun queryDatabaseSizeBytes(): Long? {
+        val mainFile = resolvedDbFile ?: return queryLogicalDatabaseSizeBytes()
+        return try {
+            if (!mainFile.isFile) return null
+            var total = mainFile.length()
+            for (suffix in listOf("-wal", "-shm")) {
+                val sidecar = File("${mainFile.path}$suffix")
+                if (sidecar.isFile) {
+                    total += sidecar.length()
+                }
+            }
+            total
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    private fun queryLogicalDatabaseSizeBytes(): Long? {
+        connection.createStatement().use { stmt ->
+            val pageCount = stmt.executeQuery("PRAGMA page_count;").use { rs ->
+                if (rs.next()) rs.getLong(1) else return null
+            }
+            val pageSize = stmt.executeQuery("PRAGMA page_size;").use { rs ->
+                if (rs.next()) rs.getLong(1) else return null
+            }
+            return (pageCount * pageSize).coerceAtLeast(0L)
         }
     }
 

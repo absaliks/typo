@@ -1,5 +1,7 @@
 package absaliks.typo.stats
 
+import kotlin.math.roundToLong
+
 enum class StatsRange(val label: String) {
     ALL_TIME("All time"),
     LAST_7_DAYS("7 days"),
@@ -102,6 +104,11 @@ data class OverallStatsSummary(
     }
 }
 
+data class StatsDatabaseInfo(
+    val path: String,
+    val sizeBytes: Long?,
+)
+
 data class StatsSnapshot(
     val summary: OverallStatsSummary,
     val sessionsChronological: List<SessionRecord>,
@@ -112,7 +119,23 @@ data class StatsSnapshot(
     val slowestChars: List<CharPerformanceSummary>,
     val allTimeSessionCount: Int,
     val allTimeBestCpm: Int,
+    val databaseInfo: StatsDatabaseInfo? = null,
 )
+
+fun formatFileSize(bytes: Long): String {
+    val clamped = bytes.coerceAtLeast(0L)
+    if (clamped < 1024L) return "$clamped B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var value = clamped / 1024.0
+    var unitIndex = 0
+    var tenths = (value * 10.0).roundToLong()
+    while (unitIndex < units.lastIndex && tenths >= 10_240L) {
+        value /= 1024.0
+        unitIndex++
+        tenths = (value * 10.0).roundToLong()
+    }
+    return "${tenths / 10}.${tenths % 10} ${units[unitIndex]}"
+}
 
 fun computePracticeStreaks(
     sessionEpochMillis: List<Long>,

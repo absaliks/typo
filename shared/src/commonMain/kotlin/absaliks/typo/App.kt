@@ -202,6 +202,7 @@ fun App(
                 AppView.STATS -> {
                     StatsScreen(
                         snapshot = statsSnapshot,
+                        databasePath = repository.databasePath,
                         isLoading = statsLoading,
                         errorMessage = statsError,
                         selectedRange = statsRange,

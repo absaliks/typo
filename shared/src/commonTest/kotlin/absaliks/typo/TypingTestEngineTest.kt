@@ -6,6 +6,7 @@ import absaliks.typo.stats.StatsRange
 import absaliks.typo.stats.WordRankingFilter
 import absaliks.typo.stats.computePracticeStreaks
 import absaliks.typo.stats.computeProgressionDeltas
+import absaliks.typo.stats.formatFileSize
 import kotlinx.coroutines.runBlocking
 import kotlin.random.Random
 import kotlin.test.Test
@@ -209,6 +210,21 @@ class TypingTestEngineTest {
         assertEquals("1h 12m", TypingTestEngine.formatTotalPracticeTime(4_320_000L))
         assertEquals("420 ms", TypingTestEngine.formatWordDuration(420L))
         assertEquals("1.4s", TypingTestEngine.formatWordDuration(1_400L))
+    }
+
+    @Test
+    fun formatFileSizeFormatsUnitsAndPromotesBoundaries() {
+        assertEquals("0 B", formatFileSize(-10L))
+        assertEquals("0 B", formatFileSize(0L))
+        assertEquals("512 B", formatFileSize(512L))
+        assertEquals("1023 B", formatFileSize(1023L))
+        assertEquals("1.0 KB", formatFileSize(1024L))
+        assertEquals("1.5 KB", formatFileSize(1536L))
+        assertEquals("1.0 MB", formatFileSize(1_048_575L))
+        assertEquals("1.0 MB", formatFileSize(1_048_576L))
+        assertEquals("1.5 MB", formatFileSize(1_572_864L))
+        assertEquals("1.0 GB", formatFileSize(1_073_741_824L))
+        assertEquals("1.0 TB", formatFileSize(1_099_511_627_776L))
     }
 
     @Test
@@ -435,6 +451,7 @@ class TypingTestEngineTest {
         repo.recordSession(now, s1.sourceLine, assertNotNull(s1.stats))
         assertEquals(1, repo.getAllTimeSessionCount())
         assertNotNull(repo.getAllTimeBestCpm())
+        assertNull(repo.databasePath)
 
         val snapshot = repo.loadStats(
             range = StatsRange.ALL_TIME,
@@ -443,6 +460,7 @@ class TypingTestEngineTest {
         )
         assertEquals(1, snapshot.summary.sessionCount)
         assertEquals(listOf("valley"), snapshot.fastestWords.map { it.word })
+        assertNull(snapshot.databaseInfo)
 
         repo.clearAll()
         assertEquals(0, repo.getAllTimeSessionCount())

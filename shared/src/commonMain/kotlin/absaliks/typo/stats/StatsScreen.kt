@@ -1,12 +1,15 @@
 package absaliks.typo.stats
 
 import absaliks.typo.TypingTestEngine
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,19 +33,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private enum class KeyInsightTab(val label: String) {
@@ -65,10 +73,13 @@ fun StatsScreen(
     onClearStats: () -> Unit,
     onStartTyping: () -> Unit,
     modifier: Modifier = Modifier,
+    databasePath: String? = null,
 ) {
     var showClearDialog by remember { mutableStateOf(false) }
     var selectedKeyTab by remember { mutableStateOf(KeyInsightTab.MOST_MISTYPED) }
     val scrollState = rememberScrollState()
+    val resolvedDatabasePath = snapshot?.databaseInfo?.path ?: databasePath
+    val databaseSizeBytes = snapshot?.databaseInfo?.sizeBytes
 
     if (showClearDialog) {
         AlertDialog(
@@ -111,32 +122,60 @@ fun StatsScreen(
         ) {
             // Header & Controls
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Bottom,
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Statistics & Progression",
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        val totalCount = snapshot?.allTimeSessionCount ?: 0
-                        Text(
-                            text = "$totalCount total test${if (totalCount == 1) "" else "s"} saved",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                val clearStatsEnabled = (snapshot?.allTimeSessionCount ?: 0) > 0
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Statistics & Progression",
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            val totalCount = snapshot?.allTimeSessionCount ?: 0
+                            Text(
+                                text = "$totalCount total test${if (totalCount == 1) "" else "s"} saved",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (resolvedDatabasePath == null) {
+                            ClearStatsButton(
+                                enabled = clearStatsEnabled,
+                                onClick = { showClearDialog = true },
+                            )
+                        }
                     }
 
-                    TextButton(
-                        onClick = { showClearDialog = true },
-                        enabled = (snapshot?.allTimeSessionCount ?: 0) > 0,
-                        colors = ButtonDefaults.textButtonColors(contentColor = ErrorTint),
-                    ) {
-                        Text("Clear Stats")
+                    if (resolvedDatabasePath != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                DatabaseInfoBar(
+                                    path = resolvedDatabasePath,
+                                    sizeBytes = databaseSizeBytes,
+                                )
+                            }
+
+                            ClearStatsButton(
+                                enabled = clearStatsEnabled,
+                                onClick = { showClearDialog = true },
+                            )
+                        }
                     }
                 }
 
@@ -397,6 +436,126 @@ fun StatsScreen(
                     RecentSessionsCard(
                         recentSessions = snapshot.recentSessions,
                         totalInRange = summary.sessionCount,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClearStatsButton(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        colors = ButtonDefaults.textButtonColors(contentColor = ErrorTint),
+    ) {
+        Text("Clear Stats")
+    }
+}
+
+@Composable
+private fun DatabaseInfoBar(
+    path: String,
+    sizeBytes: Long?,
+) {
+    val clipboard = LocalClipboard.current
+    val coroutineScope = rememberCoroutineScope()
+    var copyFeedbackCount by remember(path) { mutableStateOf(0) }
+    var showCopiedFeedback by remember(path) { mutableStateOf(false) }
+
+    LaunchedEffect(path, copyFeedbackCount) {
+        if (copyFeedbackCount == 0) return@LaunchedEffect
+        showCopiedFeedback = true
+        delay(2_000L)
+        showCopiedFeedback = false
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Database:",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                text = path,
+                modifier = Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+            )
+            if (sizeBytes != null) {
+                Text(
+                    text = "\u2022",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = formatFileSize(sizeBytes),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            val buttonBg = if (showCopiedFeedback) {
+                PositiveTint.copy(alpha = 0.14f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+            val buttonBorder = if (showCopiedFeedback) {
+                PositiveTint.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+            val buttonTint = if (showCopiedFeedback) {
+                PositiveTint
+            } else {
+                MaterialTheme.colorScheme.primary
+            }
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        coroutineScope.launch {
+                            clipboard.setClipEntry(plainTextClipEntry(path))
+                            copyFeedbackCount++
+                        }
+                    },
+                shape = RoundedCornerShape(6.dp),
+                color = buttonBg,
+                border = BorderStroke(1.dp, buttonBorder),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 68.dp)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (showCopiedFeedback) "Copied" else "Copy path",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = buttonTint,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }

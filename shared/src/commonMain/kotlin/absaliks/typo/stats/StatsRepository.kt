@@ -7,6 +7,9 @@ import absaliks.typo.WordTypingResult
 import kotlin.math.roundToLong
 
 interface StatsRepository {
+    val databasePath: String?
+        get() = null
+
     suspend fun recordSession(
         completedAtEpochMs: Long,
         sourceLine: String,
