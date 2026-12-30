@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TextsLoaderTest {
@@ -46,5 +47,42 @@ class TextsLoaderTest {
             val lines = parseTextLines(reader.readText())
             assertTrue(lines.isNotEmpty())
         }
+    }
+
+    @Test
+    fun resolveCustomTextsPathIgnoresFlagsAndFallsBackToProperty() {
+        assertNull(resolveCustomTextsPath(arrayOf("--no-sandbox")))
+        assertNull(resolveCustomTextsPath(arrayOf("-v", "--flag=value")))
+        assertEquals(
+            "prop-texts.txt",
+            resolveCustomTextsPath(arrayOf("--no-sandbox"), textsProperty = "prop-texts.txt"),
+        )
+    }
+
+    @Test
+    fun resolveCustomTextsPathSelectsPositionalArgWithFlags() {
+        assertEquals(
+            "custom.txt",
+            resolveCustomTextsPath(arrayOf("--no-sandbox", "custom.txt"), textsProperty = "prop-texts.txt"),
+        )
+    }
+
+    @Test
+    fun resolveCustomTextsPathSupportsDoubleDashSeparator() {
+        assertEquals(
+            "-texts.txt",
+            resolveCustomTextsPath(arrayOf("--no-sandbox", "--", "-texts.txt")),
+        )
+    }
+
+    @Test
+    fun resolveCustomTextsPathHandlesEmptyAndBlankArgs() {
+        assertNull(resolveCustomTextsPath(emptyArray()))
+        assertNull(resolveCustomTextsPath(arrayOf("   ", "")))
+        assertNull(resolveCustomTextsPath(arrayOf("   "), textsProperty = "  "))
+        assertEquals(
+            "prop.txt",
+            resolveCustomTextsPath(arrayOf("   ", ""), textsProperty = "prop.txt"),
+        )
     }
 }

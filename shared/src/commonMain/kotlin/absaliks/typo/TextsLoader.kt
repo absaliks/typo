@@ -15,3 +15,22 @@ internal fun parseTextLines(rawText: String): List<String> =
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .toList()
+
+fun resolveCustomTextsPath(
+    args: Array<String>,
+    textsProperty: String? = null,
+): String? {
+    var afterDoubleDash = false
+    val positionalArg = args.firstNotNullOfOrNull { arg ->
+        when {
+            afterDoubleDash -> arg.takeIf { it.isNotBlank() }
+            arg == "--" -> {
+                afterDoubleDash = true
+                null
+            }
+            arg.startsWith("-") -> null
+            else -> arg.takeIf { it.isNotBlank() }
+        }
+    }
+    return positionalArg ?: textsProperty?.takeIf { it.isNotBlank() }
+}
