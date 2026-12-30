@@ -35,6 +35,24 @@ To override the database location, pass `-DstatsDb="path/to/stats.db"`.
 ./gradlew :desktopApp:run --args="path/to/texts.txt" -DstatsDb="path/to/stats.db"
 ```
 
+## Building a Linux AppImage
+
+Build a self-contained single-file executable (no JDK/JRE required on the target machine) using `:desktopApp:createReleaseDistributable`:
+
+```bash
+./build-AppImage.sh
+```
+
+The script uses `appimagetool` from `PATH` or downloads and caches it automatically in `desktopApp/build/appimage/`, and writes the result to `build/Typo-<arch>.AppImage` (e.g. `build/Typo-x86_64.AppImage`).
+
+```bash
+./build/Typo-x86_64.AppImage
+# Or with a custom texts file:
+./build/Typo-x86_64.AppImage path/to/texts.txt
+# If FUSE is unavailable:
+APPIMAGE_EXTRACT_AND_RUN=1 ./build/Typo-x86_64.AppImage
+```
+
 ## Testing
 
 ```bash
